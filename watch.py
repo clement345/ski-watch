@@ -16,7 +16,7 @@ import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import requests
 
@@ -36,8 +36,8 @@ DIGEST_HOUR = 9        # récap quotidien (heure de Paris)
 BOOKING_EVERY = 3      # Booking (lent : Chrome) toutes les N heures
 PARIS = ZoneInfo("Europe/Paris")
 
-# Séjours testés : le séjour exact + variantes qui couvrent les dates
-STAYS = [("2026-12-30", "2027-01-03"), ("2026-12-29", "2027-01-03"), ("2026-12-30", "2027-01-04")]
+# Séjours testés (prix toujours TOTAL pour la durée du séjour)
+STAYS = [("2026-12-30", "2027-01-03"), ("2026-12-29", "2027-01-02")]
 
 # Cadres géographiques : seuls les logements dans la station comptent
 STATIONS = {
@@ -67,9 +67,29 @@ def load_env() -> None:
             os.environ.setdefault(k.strip(), v.strip())
 
 
-def euros(s: str) -> int | None:
-    digits = re.sub(r"[^\d]", "", (s or "").split(",")[0])
-    return int(digits) if digits else None
+_AMOUNT = re.compile(r"\d{1,3}(?:[ .]\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?")
+
+
+def amounts(s: str) -> list[int]:
+    """Tous les montants d'un texte, centimes ignorés : « 2 110 € (initial 2 610 €) » -> [2110, 2610]."""
+    s = re.sub(r"[\u202f\u00a0]", " ", s or "")
+    return [int(re.sub(r"[ .]", "", m.split(",")[0])) for m in _AMOUNT.findall(s)]
+
+
+def airbnb_total(sdp: dict, n_nights: int) -> int | None:
+    """Prix TOTAL du séjour (toutes nuits, réductions et taxes comprises)."""
+    for g in (sdp.get("explanationData") or {}).get("priceDetails") or []:
+        for it in g.get("items") or []:
+            if (it.get("description") or "").strip().lower() == "total":
+                a = amounts(it.get("priceString"))
+                if a:
+                    return a[0]
+    pl = sdp.get("primaryLine") or {}
+    a = amounts(pl.get("discountedPrice") or pl.get("price") or pl.get("accessibilityLabel"))
+    if not a:
+        return None
+    qual = (pl.get("qualifier") or pl.get("accessibilityLabel") or "").lower()
+    return a[0] * n_nights if "nuit" in qual else a[0]   # prix affiché à la nuit -> on multiplie
 
 
 def nights(ci: str, co: str) -> int:
@@ -100,8 +120,7 @@ def airbnb(station: str, ci: str, co: str, n: int) -> list[dict]:
             c = dl["location"]["coordinate"]
             if not (sw_lat <= c["latitude"] <= ne_lat and sw_lng <= c["longitude"] <= ne_lng):
                 continue
-            price = euros(x["structuredDisplayPrice"]["primaryLine"].get("accessibilityLabel")
-                          or x["structuredDisplayPrice"]["primaryLine"].get("price"))
+            price = airbnb_total(x["structuredDisplayPrice"], nights(ci, co))
             beds = " · ".join(m_["body"] for m_ in (x.get("structuredContent") or {}).get("mapPrimaryLine") or []
                               if m_.get("body"))
             out.append({"src": "Airbnb", "id": lid, "name": ((x.get("nameLocalized") or {}).get("localizedStringWithTranslationPreference")
@@ -133,19 +152,29 @@ def booking(browser, station: str, ci: str, co: str, n: int) -> list[dict]:
         rows = pg.evaluate("""() => [...document.querySelectorAll('[data-testid="property-card"]')].map(c => ({
             name: c.querySelector('[data-testid="title"]')?.innerText || '',
             price: c.querySelector('[data-testid="price-and-discounted-price"]')?.innerText || '',
+            stay: c.querySelector('[data-testid="price-for-x-nights"]')?.innerText || '',
+            old: c.querySelector('[data-testid="availability-rate-information"] s, s')?.innerText || '',
             dist: c.querySelector('[data-testid="distance"]')?.innerText || '',
             unit: (c.querySelector('[data-testid="recommended-units"]')?.innerText || '').replace(/\\n/g, ' · '),
-            href: c.querySelector('a[data-testid="title-link"]')?.getAttribute('href') || ''
+            href: (c.querySelector('a[data-testid="title-link"]') || c.querySelector('a[href*="/hotel/"]'))?.getAttribute('href') || ''
         }))""")
     finally:
         ctx.close()
     out = []
+    n_nights = nights(ci, co)
     for r in rows:
         if "du centre" not in r["dist"]:      # « x km de : Station » = hors station
             continue
-        path = r["href"].split("?")[0]
+        # Booking affiche le prix du séjour entier (« 4 nuits, 6 adultes ») : on le vérifie
+        stay_n = re.search(r"(\d+)\s*nuit", r["stay"])
+        if stay_n and int(stay_n.group(1)) != n_nights:
+            log(f"Booking : durée inattendue « {r['stay']} » pour {r['name']}, ignoré")
+            continue
+        a = [v for v in amounts(r["price"]) if v not in amounts(r["old"])] or amounts(r["price"])
+        price = a[-1] if a else None   # prix barré éventuel en premier, prix réel en dernier
+        path = urlparse(r["href"]).path   # href relatif ou absolu
         out.append({"src": "Booking", "id": path.rsplit("/", 1)[-1] or r["name"], "name": r["name"],
-                    "price": euros(r["price"]), "info": r["unit"][:90], "rating": "",
+                    "price": price, "info": r["unit"][:90], "rating": "",
                     "url": f"https://www.booking.com{path}?checkin={ci}&checkout={co}&group_adults={n}&no_rooms=1"
                     if path.startswith("/") else url})
     return out
@@ -192,10 +221,13 @@ def main() -> int:
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     # anciennes clés (avant l'ajout des groupes) = groupe de 6
     state = {(k if k.count("|") == 4 else k + "|6"): ({**v, "n": 6} if "n" not in v else v) for k, v in state.items()}
-    new_group = {n: not any(group_of(k) == n for k in state) for n in GROUPS}
+    # combinaison (groupe, séjour) jamais scannée -> on l'initialise sans alerte
+    new_combo = {(n, ci, co): not any(group_of(k) == n and k.split("|")[2:4] == [ci, co] for k in state)
+                 for n in GROUPS for ci, co in STAYS}
+    new_group = {n: all(new_combo[(n, ci, co)] for ci, co in STAYS) for n in GROUPS}
     now = paris.isoformat(timespec="minutes")
     seen_now, alerts, errors = {}, [], []
-    do_booking = (any(new_group.values()) or bool(os.environ.get("FORCE_BOOKING"))
+    do_booking = (any(new_combo.values()) or bool(os.environ.get("FORCE_BOOKING"))
                   or paris.hour % BOOKING_EVERY == 0)
     sources = ["Airbnb"] + (["Booking"] if do_booking else [])
 
@@ -213,7 +245,9 @@ def main() -> int:
             key = f"{x['src']}|{x['id']}|{ci}|{co}|{n}"
             seen_now[key] = {"station": station, "ci": ci, "co": co, "n": n, **x}
             old = state.get(key)
-            if x["price"] > GROUPS[n]["soft"] or new_group[n]:
+            if old and old.get("price", 0) > 100000:   # ancien prix mal lu (bug prix barré corrigé)
+                old = None
+            if x["price"] > GROUPS[n]["soft"] or new_combo[(n, ci, co)]:
                 continue
             if old is None:
                 alerts.append(fmt(station, ci, co, n, x, "🆕 Nouveau logement dispo"))
@@ -257,6 +291,21 @@ def main() -> int:
                      f"Tourne sur GitHub sans ton ordi : Airbnb toutes les heures, Booking toutes les {BOOKING_EVERY} h.",
                      f"Alerte si un logement apparaît ou baisse sous {g['soft']} € (✅ si ≤ {g['budget']} €)."]
             send("\n".join(lines + digest_lines(seen_now, n)))
+    for n in GROUPS:
+        if new_group[n]:
+            continue
+        for ci, co in STAYS:
+            if new_combo[(n, ci, co)]:
+                xs = sorted((v for k, v in seen_now.items() if v.get("n") == n and v["ci"] == ci and v["co"] == co),
+                            key=lambda v: v["price"])
+                lines = [f"📅 <b>Nouvelles dates surveillées</b> : {ci[8:10]}/{ci[5:7]} → {co[8:10]}/{co[5:7]} "
+                         f"({nights(ci, co)} nuits) · 👥 {n} pers."]
+                for station in STATIONS:
+                    b = next((v for v in xs if v["station"] == station), None)
+                    lines.append(f"• {station} : " + (f"le moins cher <a href=\"{html.escape(b['url'])}\">{b['price']} €</a> "
+                                                      f"au total ({round(b['price'] / n)} €/pers, {b['src']})" if b
+                                                      else "aucun logement dispo"))
+                send("\n".join(lines))
     for a in alerts:
         send(a)
     if not any(new_group.values()) and paris.hour == DIGEST_HOUR:
