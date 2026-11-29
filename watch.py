@@ -104,7 +104,8 @@ def airbnb(station: str, ci: str, co: str, n: int) -> list[dict]:
                           or x["structuredDisplayPrice"]["primaryLine"].get("price"))
             beds = " · ".join(m_["body"] for m_ in (x.get("structuredContent") or {}).get("mapPrimaryLine") or []
                               if m_.get("body"))
-            out.append({"src": "Airbnb", "id": lid, "name": x.get("subtitle") or x.get("title"),
+            out.append({"src": "Airbnb", "id": lid, "name": ((x.get("nameLocalized") or {}).get("localizedStringWithTranslationPreference")
+                                 or x.get("subtitle") or x.get("title")),
                         "price": price, "info": beds, "rating": x.get("avgRatingLocalized") or "",
                         "url": f"https://www.airbnb.fr/rooms/{lid}?check_in={ci}&check_out={co}&adults={n}"})
         cursors = res.get("paginationInfo", {}).get("pageCursors") or []
