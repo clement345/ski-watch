@@ -1,10 +1,10 @@
 # ski-watch
 
-Veille des logements pour le Nouvel An (6 personnes) à Val Thorens et Val d'Isère.
+Veille des logements pour le Nouvel An (groupes de 6 et de 4 personnes) à Val Thorens et Val d'Isère.
 
 - Sources : Airbnb (données JSON de la page de recherche, filtrées par cadre géographique) et Booking (Chrome headless via Playwright, établissements « du centre » uniquement).
 - Séjours testés : 30/12→03/01, 29/12→03/01, 30/12→04/01.
-- Alerte Telegram quand un logement apparaît ou baisse d'au moins 5 % sous 2 600 € (✅ si ≤ 2 000 €). Récap à 9 h.
+- Alerte Telegram quand un logement apparaît ou baisse d'au moins 5 % sous 2 600 € au total (✅ si ≤ 2 000 €), seuils réglables par groupe dans `GROUPS`. Récap à 9 h.
 - S'arrête tout seul après le 30/12/2026.
 
 ## Exécution
