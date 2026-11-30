@@ -2,3 +2,6 @@
 state.json
 logs/
 .venv/
+meta.json
+STOP
+__pycache__/

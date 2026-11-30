@@ -22,6 +22,8 @@ import requests
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / "state.json"
+META = ROOT / "meta.json"     # dernier passage Booking, dernier récap
+STOP = ROOT / "STOP"          # créé après la date limite : la chaîne GitHub ne se relance plus
 LOG = ROOT / "logs" / "watch.log"
 
 # Taille du groupe -> seuils sur le prix TOTAL du logement
@@ -33,7 +35,8 @@ GROUPS = {
 DROP_PCT = 0.05        # baisse de prix minimale pour réalerter
 STOP_AFTER = date(2026, 12, 30)
 DIGEST_HOUR = 9        # récap quotidien (heure de Paris)
-BOOKING_EVERY = 3      # Booking (lent : Chrome) toutes les N heures
+SCAN_EVERY_MIN = 10    # mode boucle : un scan toutes les N minutes
+BOOKING_EVERY_MIN = 60 # Booking (lent : Chrome) toutes les N minutes
 PARIS = ZoneInfo("Europe/Paris")
 
 # Séjours testés (prix toujours TOTAL pour la durée du séjour)
@@ -211,13 +214,14 @@ def group_of(key: str) -> int:
     return int(key.split("|")[4])
 
 
-def main() -> int:
-    load_env()
+def scan_once(meta: dict) -> bool:
+    """Un scan complet. Renvoie False si la veille est terminée (date dépassée)."""
     paris = datetime.now(PARIS)
     today = paris.date()
     if today > STOP_AFTER:
         log("Date dépassée, rien à faire.")
-        return 0
+        STOP.touch()
+        return False
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
     # anciennes clés (avant l'ajout des groupes) = groupe de 6
     state = {(k if k.count("|") == 4 else k + "|6"): ({**v, "n": 6} if "n" not in v else v) for k, v in state.items()}
@@ -227,8 +231,12 @@ def main() -> int:
     new_group = {n: all(new_combo[(n, ci, co)] for ci, co in STAYS) for n in GROUPS}
     now = paris.isoformat(timespec="minutes")
     seen_now, alerts, errors = {}, [], []
-    do_booking = (any(new_combo.values()) or bool(os.environ.get("FORCE_BOOKING"))
-                  or paris.hour % BOOKING_EVERY == 0)
+    last_bk = meta.get("last_booking")
+    do_booking = (any(new_combo.values()) or bool(os.environ.get("FORCE_BOOKING")) or not last_bk
+                  or (paris - datetime.fromisoformat(last_bk)).total_seconds() >= BOOKING_EVERY_MIN * 60 - 30)
+    os.environ.pop("FORCE_BOOKING", None)   # seulement au premier tour de la boucle
+    if do_booking:
+        meta["last_booking"] = paris.isoformat()
     sources = ["Airbnb"] + (["Booking"] if do_booking else [])
 
     def handle(src, station, ci, co, n, fn):
@@ -288,7 +296,7 @@ def main() -> int:
         if new_group[n]:
             g = GROUPS[n]
             lines = [f"🎿 <b>Veille Nouvel An lancée pour {n} personnes</b> (Val Thorens + Val d'Isère)",
-                     f"Tourne sur GitHub sans ton ordi : Airbnb toutes les heures, Booking toutes les {BOOKING_EVERY} h.",
+                     f"Tourne sur GitHub sans ton ordi : Airbnb toutes les {SCAN_EVERY_MIN} min, Booking toutes les {BOOKING_EVERY_MIN} min.",
                      f"Alerte si un logement apparaît ou baisse sous {g['soft']} € (✅ si ≤ {g['budget']} €)."]
             send("\n".join(lines + digest_lines(seen_now, n)))
     for n in GROUPS:
@@ -308,7 +316,8 @@ def main() -> int:
                 send("\n".join(lines))
     for a in alerts:
         send(a)
-    if not any(new_group.values()) and paris.hour == DIGEST_HOUR:
+    if not any(new_group.values()) and paris.hour == DIGEST_HOUR and meta.get("digest") != str(today):
+        meta["digest"] = str(today)
         lines = ["☀️ <b>Récap du matin</b> : toujours en veille."]
         for n in GROUPS:
             lines += [f"<b>👥 {n} personnes</b>"] + digest_lines(seen_now, n)
@@ -316,7 +325,7 @@ def main() -> int:
     if len(errors) >= 3:
         send("⚠️ Veille ski : plusieurs sources en erreur\n" + html.escape("\n".join(errors[:5])))
     log(f"fin : {len(seen_now)} offres, {len(alerts)} alertes, {len(errors)} erreurs")
-    return 0
+    return True
 
 
 def digest_lines(seen: dict, n: int) -> list[str]:
@@ -332,6 +341,28 @@ def digest_lines(seen: dict, n: int) -> list[str]:
                    f"<a href=\"{html.escape(b['url'])}\">{b['price']} €</a> ({b['src']}, "
                    f"{b['ci'][8:10]}/{b['ci'][5:7]}→{b['co'][8:10]}/{b['co'][5:7]}, {round(b['price'] / n)} €/pers)")
     return out
+
+
+def main() -> int:
+    """Un scan, ou en boucle pendant LOOP_MINUTES minutes (mode GitHub Actions)."""
+    load_env()
+    meta = json.loads(META.read_text()) if META.exists() else {}
+    loop_min = float(os.environ.get("LOOP_MINUTES") or 0)
+    end = time.time() + loop_min * 60
+    while True:
+        t0 = time.time()
+        try:
+            alive = scan_once(meta)
+        except Exception as ex:   # un tour raté ne doit pas casser la boucle
+            log(f"ERREUR tour de scan : {ex!r}")
+            alive = True
+        META.write_text(json.dumps(meta))
+        if not alive:
+            return 0
+        wait = SCAN_EVERY_MIN * 60 - (time.time() - t0)
+        if time.time() + max(wait, 0) >= end:
+            return 0
+        time.sleep(max(wait, 0))
 
 
 if __name__ == "__main__":

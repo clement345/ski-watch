@@ -1,18 +1,24 @@
 name: watch
 
+# Une exécution scanne en boucle toutes les 10 min pendant ~5 h 20, puis se relance elle-même.
+# Le cron horaire ne sert que de secours si la chaîne s'interrompt.
 on:
   schedule:
-    - cron: "7 * * * *"   # toutes les heures (UTC)
+    - cron: "7 * * * *"
   workflow_dispatch:
 
 concurrency:
   group: watch
   cancel-in-progress: false
 
+permissions:
+  actions: write
+  contents: read
+
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
@@ -26,20 +32,31 @@ jobs:
       - name: Restore state
         uses: actions/cache/restore@v4
         with:
-          path: state.json
+          path: |
+            state.json
+            meta.json
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Scan
+      - name: Scan (boucle)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE_BOOKING: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+          LOOP_MINUTES: "320"
         run: python watch.py
 
       - name: Save state
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: state.json
+          path: |
+            state.json
+            meta.json
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Relance
+        if: always() && hashFiles('STOP') == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run watch.yml --ref main -R ${{ github.repository }}

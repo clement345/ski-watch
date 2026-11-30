@@ -9,11 +9,11 @@ Veille des logements pour le Nouvel An (groupes de 6 et de 4 personnes) à Val T
 
 ## Exécution
 
-GitHub Actions (`.github/workflows/watch.yml`) : Airbnb toutes les heures, Booking toutes les 3 h.
-L'état (offres déjà vues) est conservé entre deux exécutions dans le cache Actions.
+GitHub Actions (`.github/workflows/watch.yml`) : une exécution scanne en boucle toutes les 10 min (Booking une fois par heure) pendant ~5 h 20, puis se relance elle-même. Le cron horaire sert de secours si la chaîne s'interrompt.
+L'état (offres déjà vues, dernier passage Booking, dernier récap) est conservé dans le cache Actions.
 Secrets requis : `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
 
-Lancer un scan à la main : onglet Actions → watch → Run workflow (Booking inclus).
+Lancer à la main : onglet Actions → watch → Run workflow (Booking inclus au premier tour).
 
 En local : `DRY=1 python watch.py` (affiche les messages sans les envoyer).
 
