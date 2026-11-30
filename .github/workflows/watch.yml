@@ -1,6 +1,6 @@
 name: watch
 
-# Une exécution scanne en boucle toutes les 10 min pendant ~5 h 20, puis se relance elle-même.
+# Airbnb uniquement. Une exécution scanne en boucle toutes les 10 min pendant ~5 h 20, puis se relance elle-même.
 # Le cron horaire ne sert que de secours si la chaîne s'interrompt.
 on:
   schedule:
@@ -46,6 +46,9 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Booking tourne sur le Mac : depuis GitHub (USA) ses prix sont en dollars, à la nuit et hors taxes
+          SOURCES: Airbnb
+          RUN_WHERE: GitHub (même ordi éteint)
           FORCE_BOOKING: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
           LOOP_MINUTES: ${{ inputs.loop_minutes || '320' }}
         run: python watch.py

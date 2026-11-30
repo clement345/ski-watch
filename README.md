@@ -9,9 +9,10 @@ Veille des logements pour le Nouvel An (groupes de 6 et de 4 personnes) à Val T
 
 ## Exécution
 
-GitHub Actions (`.github/workflows/watch.yml`) : une exécution scanne en boucle toutes les 10 min (Booking une fois par heure) pendant ~5 h 20, puis se relance elle-même. Le cron horaire sert de secours si la chaîne s'interrompt.
-L'état (offres déjà vues, dernier passage Booking, dernier récap) est conservé dans le cache Actions.
-Secrets requis : `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
+- **Airbnb** : GitHub Actions (`.github/workflows/watch.yml`, `SOURCES=Airbnb`). Une exécution scanne en boucle toutes les 10 min pendant ~5 h 20, puis se relance elle-même ; le cron horaire sert de secours. État dans le cache Actions. Secrets : `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
+- **Booking** : en local depuis la France (`SOURCES=Booking`, toutes les 20 min via launchd). Depuis les serveurs GitHub (USA), Booking affiche des prix en dollars, à la nuit et hors taxes : inutilisables. `tools/check_booking.py` montre ce que Booking renvoie.
+
+Les prix envoyés sont toujours le total du séjour, taxes comprises.
 
 Lancer à la main : onglet Actions → watch → Run workflow (Booking inclus au premier tour).
 

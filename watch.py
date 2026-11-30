@@ -21,8 +21,12 @@ from urllib.parse import urlencode, urlparse
 import requests
 
 ROOT = Path(__file__).resolve().parent
-STATE = ROOT / "state.json"
-META = ROOT / "meta.json"     # dernier passage Booking, dernier récap
+STATE = ROOT / os.environ.get("STATE_FILE", "state.json")
+META = ROOT / os.environ.get("META_FILE", "meta.json")   # dernier passage Booking, dernier récap
+# Sources actives sur cette machine. Booking doit tourner depuis la France : depuis GitHub (USA)
+# il affiche des prix en dollars, à la nuit et hors taxes.
+ENABLED = [x.strip().capitalize() for x in os.environ.get("SOURCES", "Airbnb,Booking").split(",") if x.strip()]
+WHERE = os.environ.get("RUN_WHERE", "ton Mac")
 STOP = ROOT / "STOP"          # créé après la date limite : la chaîne GitHub ne se relance plus
 LOG = ROOT / "logs" / "watch.log"
 
@@ -35,7 +39,7 @@ GROUPS = {
 DROP_PCT = 0.05        # baisse de prix minimale pour réalerter
 STOP_AFTER = date(2026, 12, 30)
 DIGEST_HOUR = 9        # récap quotidien (heure de Paris)
-SCAN_EVERY_MIN = 10    # mode boucle : un scan toutes les N minutes
+SCAN_EVERY_MIN = int(os.environ.get("SCAN_EVERY_MIN", 10))   # mode boucle : un scan toutes les N minutes
 BOOKING_EVERY_MIN = 60 # Booking (lent : Chrome) toutes les N minutes
 PARIS = ZoneInfo("Europe/Paris")
 
@@ -142,7 +146,7 @@ def airbnb(station: str, ci: str, co: str, n: int) -> list[dict]:
 # ---------------------------------------------------------------- Booking
 def booking(browser, station: str, ci: str, co: str, n: int) -> list[dict]:
     q = {"ss": STATIONS[station]["booking"], "checkin": ci, "checkout": co, "group_adults": n,
-         "no_rooms": 1, "group_children": 0, "order": "price", "lang": "fr"}
+         "no_rooms": 1, "group_children": 0, "order": "price", "lang": "fr", "selected_currency": "EUR"}
     url = "https://www.booking.com/searchresults.fr.html?" + urlencode(q)
     ctx = browser.new_context(locale="fr-FR", user_agent=UA)
     try:
@@ -154,7 +158,8 @@ def booking(browser, station: str, ci: str, co: str, n: int) -> list[dict]:
             return []
         rows = pg.evaluate("""() => [...document.querySelectorAll('[data-testid="property-card"]')].map(c => ({
             name: c.querySelector('[data-testid="title"]')?.innerText || '',
-            price: c.querySelector('[data-testid="price-and-discounted-price"]')?.innerText || '',
+            prices: [...c.querySelectorAll('[data-testid="price-and-discounted-price"]')].map(e => e.innerText),
+            rate: c.querySelector('[data-testid="availability-rate-information"]')?.innerText || '',
             stay: c.querySelector('[data-testid="price-for-x-nights"]')?.innerText || '',
             old: c.querySelector('[data-testid="availability-rate-information"] s, s')?.innerText || '',
             dist: c.querySelector('[data-testid="distance"]')?.innerText || '',
@@ -173,14 +178,34 @@ def booking(browser, station: str, ci: str, co: str, n: int) -> list[dict]:
         if stay_n and int(stay_n.group(1)) != n_nights:
             log(f"Booking : durée inattendue « {r['stay']} » pour {r['name']}, ignoré")
             continue
-        a = [v for v in amounts(r["price"]) if v not in amounts(r["old"])] or amounts(r["price"])
-        price = a[-1] if a else None   # prix barré éventuel en premier, prix réel en dernier
+        price = booking_total(r)
+        if price is None:
+            continue
         path = urlparse(r["href"]).path   # href relatif ou absolu
         out.append({"src": "Booking", "id": path.rsplit("/", 1)[-1] or r["name"], "name": r["name"],
                     "price": price, "info": r["unit"][:90], "rating": "",
                     "url": f"https://www.booking.com{path}?checkin={ci}&checkout={co}&group_adults={n}&no_rooms=1"
                     if path.startswith("/") else url})
     return out
+
+
+def booking_total(r: dict) -> int | None:
+    """Prix TOTAL du séjour sur une carte Booking, en euros. None si illisible ou pas en euros."""
+    rate = re.sub(r"[\u202f\u00a0]", " ", r.get("rate") or "")
+    prices = r.get("prices") or []
+    if "$" in rate + "".join(prices) or ("€" not in rate + "".join(prices)):
+        log(f"Booking : prix pas en euros pour {r['name']} ({(rate or ' '.join(prices))[:60]}), ignoré")
+        return None
+    m = re.search(r"Tarif\s*:\s*€?\s*(\d[\d .]*)", rate)          # « Tarif : € 1 509 » = total du séjour
+    if m:
+        return amounts(m.group(1))[0]
+    old = set(amounts(r.get("old") or ""))
+    vals = [v for p in prices for v in amounts(p) if v not in old] or [v for p in prices for v in amounts(p)]
+    if not vals:
+        return None
+    if "par nuit" in rate.lower():   # prix par nuit affiché à côté du total : le total est le plus grand
+        return max(vals)
+    return vals[-1]
 
 
 # ---------------------------------------------------------------- Telegram
@@ -223,6 +248,8 @@ def scan_once(meta: dict) -> bool:
         STOP.touch()
         return False
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    # on oublie les offres des sources désactivées ici (ex. Booking sur GitHub, prix faussés)
+    state = {k: v for k, v in state.items() if k.split("|")[0] in ENABLED}
     # anciennes clés (avant l'ajout des groupes) = groupe de 6
     state = {(k if k.count("|") == 4 else k + "|6"): ({**v, "n": 6} if "n" not in v else v) for k, v in state.items()}
     # combinaison (groupe, séjour) jamais scannée -> on l'initialise sans alerte
@@ -232,12 +259,12 @@ def scan_once(meta: dict) -> bool:
     now = paris.isoformat(timespec="minutes")
     seen_now, alerts, errors = {}, [], []
     last_bk = meta.get("last_booking")
-    do_booking = (any(new_combo.values()) or bool(os.environ.get("FORCE_BOOKING")) or not last_bk
+    do_booking = "Booking" in ENABLED and (any(new_combo.values()) or bool(os.environ.get("FORCE_BOOKING")) or not last_bk
                   or (paris - datetime.fromisoformat(last_bk)).total_seconds() >= BOOKING_EVERY_MIN * 60 - 30)
     os.environ.pop("FORCE_BOOKING", None)   # seulement au premier tour de la boucle
     if do_booking:
         meta["last_booking"] = paris.isoformat()
-    sources = ["Airbnb"] + (["Booking"] if do_booking else [])
+    sources = (["Airbnb"] if "Airbnb" in ENABLED else []) + (["Booking"] if do_booking else [])
 
     def handle(src, station, ci, co, n, fn):
         try:
@@ -262,7 +289,7 @@ def scan_once(meta: dict) -> bool:
             elif x["price"] <= old["price"] * (1 - DROP_PCT):
                 alerts.append(fmt(station, ci, co, n, x, f"📉 Baisse de prix ({old['price']} → {x['price']} €)"))
 
-    for n in GROUPS:
+    for n in GROUPS if "Airbnb" in sources else []:
         for station in STATIONS:
             for ci, co in STAYS:
                 handle("Airbnb", station, ci, co, n, lambda: airbnb(station, ci, co, n))
@@ -295,8 +322,8 @@ def scan_once(meta: dict) -> bool:
     for n in GROUPS:
         if new_group[n]:
             g = GROUPS[n]
-            lines = [f"🎿 <b>Veille Nouvel An lancée pour {n} personnes</b> (Val Thorens + Val d'Isère)",
-                     f"Tourne sur GitHub sans ton ordi : Airbnb toutes les {SCAN_EVERY_MIN} min, Booking toutes les {BOOKING_EVERY_MIN} min.",
+            lines = [f"🎿 <b>Veille {' + '.join(ENABLED)} lancée pour {n} personnes</b> (Val Thorens + Val d'Isère)",
+                     f"Tourne sur {WHERE}, scan toutes les {SCAN_EVERY_MIN} min. Prix = total du séjour, taxes comprises.",
                      f"Alerte si un logement apparaît ou baisse sous {g['soft']} € (✅ si ≤ {g['budget']} €)."]
             send("\n".join(lines + digest_lines(seen_now, n)))
     for n in GROUPS:
@@ -318,7 +345,7 @@ def scan_once(meta: dict) -> bool:
         send(a)
     if not any(new_group.values()) and paris.hour == DIGEST_HOUR and meta.get("digest") != str(today):
         meta["digest"] = str(today)
-        lines = ["☀️ <b>Récap du matin</b> : toujours en veille."]
+        lines = [f"☀️ <b>Récap du matin {' + '.join(ENABLED)}</b> : toujours en veille."]
         for n in GROUPS:
             lines += [f"<b>👥 {n} personnes</b>"] + digest_lines(seen_now, n)
         send("\n".join(lines))

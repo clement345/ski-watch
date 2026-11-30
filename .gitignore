@@ -5,3 +5,5 @@ logs/
 meta.json
 STOP
 __pycache__/
+state*.json
+meta*.json
