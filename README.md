@@ -4,7 +4,7 @@ Veille des logements pour le Nouvel An (groupes de 6 et de 4 personnes) à Val T
 
 - Sources : Airbnb (données JSON de la page de recherche, filtrées par cadre géographique) et Booking (Chrome headless via Playwright, établissements « du centre » uniquement).
 - Séjours testés : 30/12→03/01 et 29/12→02/01 (4 nuits). Les prix sont toujours le total du séjour : ligne « Total » du détail Airbnb (réductions et taxes comprises), prix « N nuits » de Booking (durée vérifiée).
-- Alerte Telegram quand un logement apparaît ou baisse d'au moins 5 % sous 2 600 € au total (✅ si ≤ 2 000 €), seuils réglables par groupe dans `GROUPS`. Récap à 9 h.
+- Alerte Telegram uniquement pour les nouvelles annonces sous 2 600 € au total (✅ si ≤ 2 000 €), une seule fois par annonce, toutes variantes (groupe, dates) réunies dans un message. Les annonces déjà en ligne au démarrage sont considérées comme connues. Seuils réglables par groupe dans `GROUPS`.
 - S'arrête tout seul après le 30/12/2026.
 
 ## Exécution

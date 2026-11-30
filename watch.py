@@ -1,7 +1,7 @@
 """Veille logements Nouvel An : Val Thorens et Val d'Isère, groupes de 6 et de 4 personnes.
 
-Scanne Airbnb (requête HTTP) et Booking (Chrome headless), compare avec le scan
-précédent et envoie une alerte Telegram quand un logement apparaît ou baisse de prix.
+Scanne Airbnb (requête HTTP) et Booking (Chrome headless), compare avec les scans
+précédents et envoie une alerte Telegram, une seule fois, pour chaque nouvelle annonce.
 Lancé toutes les heures par GitHub Actions (.github/workflows/watch.yml).
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ import requests
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / os.environ.get("STATE_FILE", "state.json")
-META = ROOT / os.environ.get("META_FILE", "meta.json")   # dernier passage Booking, dernier récap
+META = ROOT / os.environ.get("META_FILE", "meta.json")   # dernier passage Booking, annonces déjà envoyées
 # Sources actives sur cette machine. Booking doit tourner depuis la France : depuis GitHub (USA)
 # il affiche des prix en dollars, à la nuit et hors taxes.
 ENABLED = [x.strip().capitalize() for x in os.environ.get("SOURCES", "Airbnb,Booking").split(",") if x.strip()]
@@ -36,9 +36,7 @@ GROUPS = {
     6: {"budget": 2000, "soft": 2600},
     4: {"budget": 2000, "soft": 2600},
 }
-DROP_PCT = 0.05        # baisse de prix minimale pour réalerter
 STOP_AFTER = date(2026, 12, 30)
-DIGEST_HOUR = 9        # récap quotidien (heure de Paris)
 SCAN_EVERY_MIN = int(os.environ.get("SCAN_EVERY_MIN", 10))   # mode boucle : un scan toutes les N minutes
 BOOKING_EVERY_MIN = 60 # Booking (lent : Chrome) toutes les N minutes
 PARIS = ZoneInfo("Europe/Paris")
@@ -220,18 +218,19 @@ def send(text: str) -> None:
         log(f"Telegram erreur {r.status_code} {r.text[:200]}")
 
 
-def fmt(station: str, ci: str, co: str, n: int, x: dict, tag: str) -> str:
+def fmt_listing(variants: list) -> str:
+    """Un message par annonce : toutes les combinaisons groupe/séjour trouvées sous le seuil."""
     e = html.escape
-    pp = round(x["price"] / n)
-    budget = GROUPS[n]["budget"]
-    flag = "✅ dans le budget" if x["price"] <= budget else f"⚠️ +{x['price'] - budget} € au-dessus du budget"
-    return (f"{tag} <b>{e(station)}</b> · 👥 {n} pers. · {x['src']}\n"
-            f"<b>{e(x['name'] or '?')}</b>\n"
-            f"💶 <b>{x['price']} €</b> total ({pp} €/pers) · {flag}\n"
-            f"📅 {ci[8:10]}/{ci[5:7]} → {co[8:10]}/{co[5:7]} ({nights(ci, co)} nuits)"
-            + (f"\n🛏 {e(x['info'])}" if x["info"] else "")
-            + (f" · ⭐ {e(x['rating'])}" if x["rating"] else "")
-            + f"\n<a href=\"{e(x['url'])}\">Voir l'annonce</a>")
+    station, _, _, _, x = variants[0]
+    lines = [f"🆕 <b>Nouvelle annonce</b> · <b>{e(station)}</b> · {x['src']}", f"<b>{e(x['name'] or '?')}</b>"]
+    if x["info"] or x["rating"]:
+        lines.append("🛏 " + e(x["info"]) + (f" · ⭐ {e(x['rating'])}" if x["rating"] else ""))
+    for _, ci, co, n, v in sorted(variants, key=lambda t: (-t[3], t[1])):
+        budget = GROUPS[n]["budget"]
+        flag = "✅" if v["price"] <= budget else f"⚠️ +{v['price'] - budget} €"
+        lines.append(f"• 👥 {n} pers. · {ci[8:10]}/{ci[5:7]}→{co[8:10]}/{co[5:7]} : <b>{v['price']} €</b> au total "
+                     f"({round(v['price'] / n)} €/pers) {flag} · <a href=\"{e(v['url'])}\">lien</a>")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- main
@@ -258,6 +257,11 @@ def scan_once(meta: dict) -> bool:
     new_group = {n: all(new_combo[(n, ci, co)] for ci, co in STAYS) for n in GROUPS}
     now = paris.isoformat(timespec="minutes")
     seen_now, alerts, errors = {}, [], []
+    candidates: dict[str, list] = {}   # annonce (source|id) -> variantes (groupe, séjour) sous le seuil
+    # annonces déjà connues : jamais renvoyées. Au premier passage, tout ce qui est déjà en ligne compte comme connu.
+    if "sent" not in meta:
+        meta["sent"] = sorted({"|".join(k.split("|")[:2]) for k in state})
+    sent = set(meta["sent"])
     last_bk = meta.get("last_booking")
     do_booking = "Booking" in ENABLED and (any(new_combo.values()) or bool(os.environ.get("FORCE_BOOKING")) or not last_bk
                   or (paris - datetime.fromisoformat(last_bk)).total_seconds() >= BOOKING_EVERY_MIN * 60 - 30)
@@ -279,15 +283,8 @@ def scan_once(meta: dict) -> bool:
                 continue
             key = f"{x['src']}|{x['id']}|{ci}|{co}|{n}"
             seen_now[key] = {"station": station, "ci": ci, "co": co, "n": n, **x}
-            old = state.get(key)
-            if old and old.get("price", 0) > 100000:   # ancien prix mal lu (bug prix barré corrigé)
-                old = None
-            if x["price"] > GROUPS[n]["soft"] or new_combo[(n, ci, co)]:
-                continue
-            if old is None:
-                alerts.append(fmt(station, ci, co, n, x, "🆕 Nouveau logement dispo"))
-            elif x["price"] <= old["price"] * (1 - DROP_PCT):
-                alerts.append(fmt(station, ci, co, n, x, f"📉 Baisse de prix ({old['price']} → {x['price']} €)"))
+            if x["price"] <= GROUPS[n]["soft"] and not new_combo[(n, ci, co)]:
+                candidates.setdefault(f"{x['src']}|{x['id']}", []).append((station, ci, co, n, x))
 
     for n in GROUPS if "Airbnb" in sources else []:
         for station in STATIONS:
@@ -319,55 +316,28 @@ def scan_once(meta: dict) -> bool:
                  for k, v in seen_now.items()}
     STATE.write_text(json.dumps(new_state, indent=1, ensure_ascii=False))
 
-    for n in GROUPS:
-        if new_group[n]:
-            g = GROUPS[n]
-            lines = [f"🎿 <b>Veille {' + '.join(ENABLED)} lancée pour {n} personnes</b> (Val Thorens + Val d'Isère)",
-                     f"Tourne sur {WHERE}, scan toutes les {SCAN_EVERY_MIN} min. Prix = total du séjour, taxes comprises.",
-                     f"Alerte si un logement apparaît ou baisse sous {g['soft']} € (✅ si ≤ {g['budget']} €)."]
-            send("\n".join(lines + digest_lines(seen_now, n)))
-    for n in GROUPS:
-        if new_group[n]:
+    # démarrage ou nouvelles dates : tout ce qui est déjà en ligne est marqué connu, sans rien envoyer
+    for k, v in seen_now.items():
+        if new_combo.get((v.get("n"), v["ci"], v["co"])):
+            sent.add("|".join(k.split("|")[:2]))
+    if all(new_group.values()) and not meta.get("started"):
+        meta["started"] = now
+        send(f"🎿 <b>Veille {' + '.join(ENABLED)} lancée</b> sur {WHERE} (Val Thorens + Val d'Isère, 6 et 4 pers.).\n"
+             f"Tu ne recevras que les <b>nouvelles</b> annonces sous {max(g['soft'] for g in GROUPS.values())} € "
+             f"au total, une seule fois chacune.")
+    # nouvelles annonces : un seul message par annonce, toutes variantes réunies
+    for lid, variants in candidates.items():
+        if lid in sent:
             continue
-        for ci, co in STAYS:
-            if new_combo[(n, ci, co)]:
-                xs = sorted((v for k, v in seen_now.items() if v.get("n") == n and v["ci"] == ci and v["co"] == co),
-                            key=lambda v: v["price"])
-                lines = [f"📅 <b>Nouvelles dates surveillées</b> : {ci[8:10]}/{ci[5:7]} → {co[8:10]}/{co[5:7]} "
-                         f"({nights(ci, co)} nuits) · 👥 {n} pers."]
-                for station in STATIONS:
-                    b = next((v for v in xs if v["station"] == station), None)
-                    lines.append(f"• {station} : " + (f"le moins cher <a href=\"{html.escape(b['url'])}\">{b['price']} €</a> "
-                                                      f"au total ({round(b['price'] / n)} €/pers, {b['src']})" if b
-                                                      else "aucun logement dispo"))
-                send("\n".join(lines))
+        sent.add(lid)
+        alerts.append(fmt_listing(variants))
+    meta["sent"] = sorted(sent)
     for a in alerts:
         send(a)
-    if not any(new_group.values()) and paris.hour == DIGEST_HOUR and meta.get("digest") != str(today):
-        meta["digest"] = str(today)
-        lines = [f"☀️ <b>Récap du matin {' + '.join(ENABLED)}</b> : toujours en veille."]
-        for n in GROUPS:
-            lines += [f"<b>👥 {n} personnes</b>"] + digest_lines(seen_now, n)
-        send("\n".join(lines))
     if len(errors) >= 3:
         send("⚠️ Veille ski : plusieurs sources en erreur\n" + html.escape("\n".join(errors[:5])))
     log(f"fin : {len(seen_now)} offres, {len(alerts)} alertes, {len(errors)} erreurs")
     return True
-
-
-def digest_lines(seen: dict, n: int) -> list[str]:
-    out = []
-    for station in STATIONS:
-        xs = sorted((v for v in seen.values() if v["station"] == station and v.get("n", 6) == n),
-                    key=lambda v: v["price"])
-        if not xs:
-            out.append(f"• {station} : aucun logement dispo")
-            continue
-        b = xs[0]
-        out.append(f"• {station} : {len({(v['src'], v['id']) for v in xs})} logements, le moins cher "
-                   f"<a href=\"{html.escape(b['url'])}\">{b['price']} €</a> ({b['src']}, "
-                   f"{b['ci'][8:10]}/{b['ci'][5:7]}→{b['co'][8:10]}/{b['co'][5:7]}, {round(b['price'] / n)} €/pers)")
-    return out
 
 
 def main() -> int:
