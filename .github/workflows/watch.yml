@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: "7 * * * *"
   workflow_dispatch:
+    inputs:
+      loop_minutes:
+        description: "Durée de la boucle (minutes)"
+        default: "320"
 
 concurrency:
   group: watch
@@ -43,7 +47,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FORCE_BOOKING: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
-          LOOP_MINUTES: "320"
+          LOOP_MINUTES: ${{ inputs.loop_minutes || '320' }}
         run: python watch.py
 
       - name: Save state
